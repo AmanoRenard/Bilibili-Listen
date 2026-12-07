@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Bilibili Listen（哔哩哔哩听视频插件）
 // @namespace    bilibili-listen
-// @version      1.0.1
+// @version      1.0.2
 // @description  在播放器底栏加入听视频开关，点击后只播声音、不加载画面，支持听直播（仅隐藏画面）；默认不记忆开关状态，可在设置菜单开启「记忆听！」。
 // @author       PASS来自母星吖（UID:319120780）
 // @homepage     https://github.com/AmanoRenard/Bilibili-Listen
@@ -154,6 +154,39 @@
     let playurlCount = 0;
     /** 最近一次 playurl 的清晰度信息 */
     const lastMeta = { quality: 0, accept: [], hasDash: false, hasVideo: false, audio: [], audioKbps: 0, activeAudioId: 0 };
+
+    /** 码率只由「实际在播轨」决定；集中写入，方便从日志确认数值来源 */
+    let lastAudioKbpsLogAt = 0;
+    let lastAudioCandidatesLogAt = 0;
+    let lastAudioMissLogAt = 0;
+    /** 切换/重进后的短暂保护期：丢弃在飞的旧分片，避免锁上旧清晰度码率 */
+    let audioKbpsHoldUntil = 0;
+
+    /** bandwidth 是标称值；官方统计按向下取整显示，避免 324.x 被我们显示成 325 */
+    function kbpsFromBandwidth(bw) {
+        const n = Number(bw) || 0;
+        return n > 0 ? Math.max(1, Math.floor(n / 1000)) : 0;
+    }
+
+    function setAudioKbps(kbps, source) {
+        const v = Number(kbps) > 0 ? Math.round(Number(kbps)) : 0;
+        if (v === lastMeta.audioKbps) return;
+        lastMeta.audioKbps = v;
+        const now = Date.now();
+        if (now - lastAudioKbpsLogAt > 300) {
+            lastAudioKbpsLogAt = now;
+            log('音频码率 ' + (v || '?') + 'Kbps（来源：' + source + '）');
+        }
+    }
+
+    function logAudioCandidates() {
+        const now = Date.now();
+        if (now - lastAudioCandidatesLogAt < 1000) return;
+        lastAudioCandidatesLogAt = now;
+        const list = (lastMeta.audio || []).map((a) => a.id + ':' + a.bandwidth + ':' + a.codecs).join(' | ');
+        log('playurl 音轨候选 [' + list + ']，activeId=' + (lastMeta.activeAudioId || 0) + '（不据此猜码率）');
+    }
+
     /** 命中 durl（无 dash，无法拆分音视频） */
     let sawNoDash = false;
 
@@ -183,17 +216,19 @@
             lastMeta.hasDash = true;
             lastMeta.hasVideo = Array.isArray(d.dash.video) && d.dash.video.length > 0;
             if (Array.isArray(d.dash.audio) && d.dash.audio.length) {
-                let maxBw = 0;
-                lastMeta.audio = d.dash.audio.map((a) => {
-                    const bw = Number(a && a.bandwidth) || 0;
-                    if (bw > maxBw) maxBw = bw;
-                    return { id: a && a.id, bandwidth: bw, codecs: (a && a.codecs) || '' };
-                });
-                if (maxBw > 0) lastMeta.audioKbps = Math.round(maxBw / 1000);
-                // 已经识别出实际在播的音频轨时，优先用它，而不是最高带宽
+                lastMeta.audio = d.dash.audio.map((a) => ({
+                    id: a && a.id,
+                    bandwidth: Number(a && a.bandwidth) || 0,
+                    codecs: (a && a.codecs) || '',
+                }));
+                // playurl 里的 bandwidth 只是标称值，B 站预取/重建时会变化，
+                // 但播放器可能还在播原来那条流；这里只更新候选列表，绝不改显示码率。
+                // 码率只在 noteAudioSegment() 里从第一个真实分片取值，然后锁定。
                 if (lastMeta.activeAudioId) {
                     const act = lastMeta.audio.find((a) => Number(a.id) === lastMeta.activeAudioId);
-                    if (act && act.bandwidth > 0) lastMeta.audioKbps = Math.round(act.bandwidth / 1000);
+                    if (!act) logAudioCandidates();
+                } else {
+                    logAudioCandidates();
                 }
             }
         } else if (d.durl || d.dash === null) {
@@ -267,10 +302,12 @@
         return emptyBlobUrl;
     }
 
-    /** 从音频分片 URL 识别实际在播的音频轨 id（形如 -30280.m4s） */
+    /** 从音频分片 URL 识别实际在播的音频轨 id（如 -30280.m4s、30280_1.m4s） */
     function noteAudioSegment(url) {
         if (!url || page.isLive) return;
-        const m = String(url).match(/(\d{5})\.m4s/i);
+        // 切换期间及保护期内的分片属于旧清晰度，不能拿来锁码率
+        if (videoQ.busySwitch || Date.now() < audioKbpsHoldUntil) return;
+        const m = String(url).match(/(?:^|[-/])(\d{4,6})(?:[_-]\d+)?\.m4s(?:[?#]|$)/i);
         if (!m) return;
         const id = Number(m[1]);
         if (!id || lastMeta.activeAudioId === id) return;
@@ -279,11 +316,22 @@
         for (let i = 0; i < list.length; i++) {
             if (Number(list[i].id) === id) { rep = list[i]; break; }
         }
-        if (!rep) return;   // 不是音频轨（可能是视频分片），不动
+        if (!rep) {
+            // 视频分片也可能是 5 位数字，只在音轨列表里命中才认；否则记日志后忽略
+            const now = Date.now();
+            if (now - lastAudioMissLogAt > 2000) {
+                lastAudioMissLogAt = now;
+                log('分片轨 id=' + id + ' 不在当前音轨列表，忽略');
+            }
+            return;
+        }
         lastMeta.activeAudioId = id;
-        if (rep.bandwidth > 0) lastMeta.audioKbps = Math.round(rep.bandwidth / 1000);
-        log('当前音频轨 id=' + id + ' → ' + (lastMeta.audioKbps || '?') + 'Kbps');
-        applyVideoQualityLabel();
+        // 首段确认后锁定：之后即使 playurl 里同一 id 的 bandwidth 变了，也不改显示。
+        if (!lastMeta.audioKbps && rep.bandwidth > 0) {
+            setAudioKbps(kbpsFromBandwidth(rep.bandwidth), '音频分片（首次，已锁定）');
+            log('当前音频轨 id=' + id + ' → ' + (lastMeta.audioKbps || '?') + 'Kbps');
+            applyVideoQualityLabel();
+        }
     }
 
     /** 是否应阻断该请求（只拦已知的视频分片，宁可漏拦也不误伤音频） */
@@ -664,6 +712,35 @@
     const VIDEO_RAW_ATTR = 'data-bili-listen-video-raw';
 
     /**
+     * 统计信息面板里的官方 Audio DataRate。
+     * dash.audio[].bandwidth 是标称/峰值带宽（例如 250Kbps），不等于播放器实际 Audio DataRate（例如 182Kbps），
+     * 所以只要面板里读得到官方值，就优先用它，并缓存到换内容为止。
+     */
+    let officialAudioKbps = 0;
+    let lastOfficialAudioScanAt = 0;
+
+    function readOfficialAudioKbps() {
+        const now = Date.now();
+        if (now - lastOfficialAudioScanAt < 400) return officialAudioKbps;
+        lastOfficialAudioScanAt = now;
+        const nodes = document.querySelectorAll('div, span, li');
+        for (let i = 0; i < nodes.length; i++) {
+            const el = nodes[i];
+            const t = (el.textContent || '').replace(/\s+/g, ' ').trim();
+            if (!t || t.length > 200 || !/Audio\s*DataRate/i.test(t)) continue;
+            const m = t.match(/Audio\s*DataRate\s*[:：]?\s*(\d+(?:\.\d+)?)\s*Kbps/i);
+            if (!m) continue;
+            const v = Math.round(Number(m[1]));
+            if (v > 0) {
+                if (v !== officialAudioKbps) log('官方 Audio DataRate → ' + v + 'Kbps');
+                officialAudioKbps = v;
+                return v;
+            }
+        }
+        return officialAudioKbps;
+    }
+
+    /**
      * 点播底栏显示「音频码率(分辨率)」，例如 167Kbps(720P)。
      * 清晰度菜单列表不动；关闭听模式时恢复 B 站原文。
      */
@@ -696,7 +773,7 @@
             el.setAttribute(VIDEO_RAW_ATTR, raw);
         }
 
-        const kbps = lastMeta.audioKbps || 0;
+        const kbps = readOfficialAudioKbps() || lastMeta.audioKbps || 0;
         const m = raw.match(/(\d{3,4})\s*P/i);
         if (!kbps || !m) {
             if (isCustom && raw) el.textContent = raw;
@@ -824,6 +901,13 @@
             log('已经是目标清晰度 qn=' + targetQn + '，无需切换');
             return;
         }
+
+        // 切清晰度是允许码率变化的唯一时机：解锁，等切换后的第一个音频分片重新取值并锁定。
+        lastMeta.activeAudioId = 0;
+        setAudioKbps(0, '切换清晰度');
+        officialAudioKbps = 0;
+        lastOfficialAudioScanAt = 0;
+        audioKbpsHoldUntil = Date.now() + 1200;
 
         // 整个切换过程盖遮罩并压住播放量。
         // 关键：先置 busySwitch 再 beginSwitchPause，包装后的 play 才会生效。
@@ -1244,6 +1328,8 @@
         videoQ.playWrapper = null;
         videoQ.originalPlay = null;
         videoQ.busySwitch = false;
+        // 切换结束，保护期到此为止；之后的分片属于新清晰度，可以重新取码率
+        audioKbpsHoldUntil = 0;
 
         if (resume) {
             const v = getVideoEl();
@@ -2852,15 +2938,14 @@ html[data-bili-listen-quiet] .quality-wrap .panel * {
         }
         if (!liveQ.panelW) return;   // 量不到（面板没展开）就先不改，等它展开再说
 
-        // 1) 隐藏全部档位行。真实结构是 .panel > .list-it（「画质增强」也包在一个 .list-it 里），
-        //    主线是 .panel > .line-wrap，必须留着。
+        // 1) 只隐藏真正的画质档位行，主线/线路项必须留着。
+        //    不能再用 :scope > .list-it 一刀切：线路子项也可能复用 .list-it，
+        //    那样点「主线」后线路会被我们藏掉，表现为说明瞬间盖回、切不了线路。
+        listLiveQualityItems().forEach((it) => hideLiveRow(it.el));
         const listIts = panel.querySelectorAll(':scope > .list-it');
-        if (listIts.length) {
-            for (let i = 0; i < listIts.length; i++) hideLiveRow(listIts[i]);
-        } else {
-            // 结构变了就退回按文字隐藏
-            listLiveQualityItems().forEach((it) => hideLiveRow(it.el));
-            hideLiveRow(findLiveRowByText(panel, /^(画质增强|画质提升|自动|智能)/));
+        for (let i = 0; i < listIts.length; i++) {
+            const t = (listIts[i].textContent || '').replace(/\s+/g, '');
+            if (parseLiveQn(t) || /^(画质增强|画质提升|自动|智能)/.test(t)) hideLiveRow(listIts[i]);
         }
 
         // 2) 主线（线路切换）保留，说明文字接在它后面，滑块排在说明下面
@@ -3026,6 +3111,16 @@ html[data-bili-listen-quiet] .quality-wrap .panel * {
         state.on = !!on;
         if (state.memory) store.set(KEY_STATE, state.on ? '1' : '0');
 
+        // 进出听模式都是重新取码率的边界：尤其退出后手动切了清晰度，
+        // 再开启时必须从新的音频分片重新取值，不能沿用上一次的锁定值。
+        if (changed) {
+            lastMeta.activeAudioId = 0;
+            setAudioKbps(0, '听模式切换');
+            officialAudioKbps = 0;
+            lastOfficialAudioScanAt = 0;
+            audioKbpsHoldUntil = Date.now() + 1200;
+        }
+
         applyHide();
         ensureCover();
         applyVideoQualityLabel();
@@ -3129,7 +3224,10 @@ html[data-bili-listen-quiet] .quality-wrap .panel * {
 
         // 换内容后音频轨 id / 码率都要重新识别
         lastMeta.activeAudioId = 0;
-        lastMeta.audioKbps = 0;
+        setAudioKbps(0, '内容切换');
+        officialAudioKbps = 0;
+        lastOfficialAudioScanAt = 0;
+        audioKbpsHoldUntil = Date.now() + 1200;
 
         // 默认不记忆：换视频/换直播间一律回到关闭态
         const want = state.memory ? state.on : false;
